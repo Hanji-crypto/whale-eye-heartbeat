@@ -1,0 +1,90 @@
+name: watch
+on:
+  schedule:
+    - cron: "7,37 * * * *"
+  workflow_dispatch:
+    inputs:
+      threshold_minutes:
+        description: "途絶とみなす分数（試験用。既定 120）"
+        required: false
+        default: "120"
+permissions:
+  actions: read
+concurrency:
+  group: watch
+  cancel-in-progress: false
+jobs:
+  watch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}
+          SLACK_TO: U0CCTUU8XB2
+          THRESHOLD_MIN: ${{ inputs.threshold_minutes || '120' }}
+        shell: python3 {0}
+        run: |
+          import json, os, subprocess, io, zipfile, urllib.request, datetime as dt, pathlib
+          REPO = os.environ["REPO"]
+          TH = dt.timedelta(minutes=int(os.environ["THRESHOLD_MIN"]))
+          REPEAT = dt.timedelta(hours=6)
+          NOW = dt.datetime.now(dt.timezone.utc)
+          JST = dt.timezone(dt.timedelta(hours=9))
+
+          def gh(path, raw=False):
+              r = subprocess.run(["gh", "api", path], capture_output=True, timeout=60)
+              if r.returncode:
+                  raise SystemExit(f"gh api failed: {path}: {r.stderr.decode()[:200]}")
+              return r.stdout if raw else json.loads(r.stdout)
+
+          def ts(s):
+              return dt.datetime.fromisoformat(s.replace("Z", "+00:00"))
+
+          # 前回の状態（直前の回の artifact）
+          state = {"down": False, "last_alert": None}
+          arts = gh(f"repos/{REPO}/actions/artifacts?name=watch-state&per_page=1")["artifacts"]
+          if arts and not arts[0]["expired"]:
+              z = zipfile.ZipFile(io.BytesIO(gh(arts[0]["archive_download_url"], raw=True)))
+              state.update(json.loads(z.read("state.json")))
+
+          runs = gh(f"repos/{REPO}/actions/workflows/heartbeat.yml/runs?per_page=1")["workflow_runs"]
+          last = ts(runs[0]["created_at"]) if runs else None
+          gap = NOW - last if last else None
+          last_s = last.astimezone(JST).strftime("%m/%d %H:%M JST") if last else "記録なし"
+          print(f"last heartbeat: {last_s} gap: {gap} threshold: {TH} state: {state}")
+
+          msg = None
+          if gap is None or gap > TH:
+              la = ts(state["last_alert"]) if state.get("last_alert") else None
+              if not state["down"] or la is None or NOW - la >= REPEAT:
+                  h = TH.total_seconds() / 3600
+                  span = f"{h:g} 時間" if h >= 1 else f"{int(TH.total_seconds() // 60)} 分"
+                  msg = (f":rotating_light: Mac からの合図が {span}途絶えています（最後 {last_s}）。"
+                         "Mac の電源・スリープ・ネットを確認してください")
+                  state = {"down": True, "last_alert": NOW.isoformat()}
+          elif state["down"]:
+              msg = f":large_green_circle: Mac からの合図が戻りました（最後 {last_s}）"
+              state = {"down": False, "last_alert": None}
+
+          if msg:
+              req = urllib.request.Request(
+                  "https://slack.com/api/chat.postMessage",
+                  data=json.dumps({"channel": os.environ["SLACK_TO"], "text": msg}).encode(),
+                  headers={"Content-Type": "application/json; charset=utf-8",
+                           "Authorization": "Bearer " + os.environ["SLACK_BOT_TOKEN"]})
+              res = json.loads(urllib.request.urlopen(req, timeout=20).read())
+              print("slack:", res.get("ok"), res.get("error", ""), "|", msg)
+              if not res.get("ok"):
+                  raise SystemExit(f"slack failed: {res.get('error')}")
+
+          pathlib.Path("state").mkdir(exist_ok=True)
+          pathlib.Path("state/state.json").write_text(json.dumps(state))
+      - uses: actions/upload-artifact@v4
+        with:
+          name: watch-state
+          path: state/state.json
+          retention-days: 7
+          overwrite: true

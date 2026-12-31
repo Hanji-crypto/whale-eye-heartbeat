@@ -1,0 +1,11 @@
+name: heartbeat
+on:
+  repository_dispatch:
+    types: [heartbeat]
+permissions: {}
+jobs:
+  beat:
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - run: echo "heartbeat received"
